@@ -28,6 +28,21 @@ public class SubscriptionAccount {
   private boolean suspended;
   @Column(length = 300)
   private String adminNotes;
+  /** Datos de facturacion del ultimo pago en SP-Pagos: se proponen en el siguiente para no escribirlos otra vez. */
+  @Column(length = 5)
+  private String billingDocumentType;
+  @Column(length = 15)
+  private String billingDocument;
+  @Column(length = 200)
+  private String billingName;
+  @Column(length = 160)
+  private String billingEmail;
+  @Column(length = 10)
+  private String billingPhone;
+  @Column(length = 200)
+  private String billingAddress;
+  @Column(length = 100)
+  private String billingCity;
   private Instant createdAt;
   private Instant updatedAt;
 

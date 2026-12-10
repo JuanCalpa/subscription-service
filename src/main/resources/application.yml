@@ -22,6 +22,22 @@ services:
   tenant-management:
     # Valida las sesiones (/auth/me) y dice quien es super administrador.
     base-url: ${TENANT_SERVICE_URL:http://localhost:8081/api}
+  audit:
+    # reporting-audit-service: auditoria del parqueadero.
+    base-url: ${AUDIT_SERVICE_URL:http://localhost:8085/api}
 
 # Modelo de recargas: las entradas de bienvenida, el valor de la mensualidad y el aviso de saldo bajo se fijan en el panel del super administrador.
 # Sin saldo suficiente no se registran entradas de vehiculos ni se venden o renuevan mensualidades.
+
+# Pasarela SP-Pagos (checkout externo) para pagar recargas en linea. La API key va solo en variables de entorno / .env.
+sp-pagos:
+  # Sandbox: https://www.sp-sandbox.com · Produccion: https://www.sp-pagos.com
+  base-url: ${SP_PAGOS_BASE_URL:https://www.sp-sandbox.com}
+  api-key: ${SP_PARQUEADEROS_API_KEY:}
+  # A donde vuelve el usuario despues de pagar (vista /pagos/resultado de la web).
+  return-url: ${SP_PAGOS_RETURN_URL:http://localhost:4200/pagos/resultado}
+
+# Auditoria del parqueadero: recargas aprobadas/rechazadas, codigos canjeados y ajustes de saldo.
+# Llave compartida con reporting-audit-service (AUDIT_INTERNAL_KEY); sin ella no se audita.
+audit:
+  internal-key: ${AUDIT_INTERNAL_KEY:}

@@ -89,6 +89,11 @@ public class CatalogService {
     return toResponse(rechargeRepository.save(item));
   }
 
+  @Transactional
+  public void deleteRecharge(UUID uuid) {
+    rechargeRepository.delete(recharge(uuid));
+  }
+
   public RechargePackage recharge(UUID uuid) {
     return rechargeRepository.findByUuid(uuid).orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "Recarga no encontrada"));
   }

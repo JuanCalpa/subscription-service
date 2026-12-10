@@ -24,12 +24,14 @@ public class CatalogSeeder implements CommandLineRunner {
   @Override
   @Transactional
   public void run(String... args) {
-    if (rechargeRepository.count() == 0) {
+    // Solo en la primera instalacion: si el super administrador borra todas las recargas no se vuelven a crear.
+    boolean firstRun = !settingsRepository.existsById(PlatformSettings.SINGLETON_ID);
+    if (firstRun && rechargeRepository.count() == 0) {
       recharge("Recarga 500 entradas", 500, 40_000, 1);
       recharge("Recarga 1.000 entradas", 1_000, 70_000, 2);
       recharge("Recarga 3.000 entradas", 3_000, 180_000, 3);
     }
-    if (!settingsRepository.existsById(PlatformSettings.SINGLETON_ID)) {
+    if (firstRun) {
       settingsRepository.save(PlatformSettings.builder()
         .id(PlatformSettings.SINGLETON_ID)
         .monthlyCostEntries(30)

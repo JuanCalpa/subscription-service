@@ -41,13 +41,6 @@ public class SubscriptionController {
     return accountService.movements(tenantId);
   }
 
-  /** Comprar una recarga: queda pendiente hasta que se confirme el pago. Propietario o administrador. */
-  @PostMapping("/purchases")
-  public MovementResponse purchase(@RequestHeader("X-Tenant-Id") UUID tenantId, @Valid @RequestBody PurchaseRequest request, HttpServletRequest http) {
-    requireManager(http, "comprar recargas");
-    return accountService.requestPurchase(tenantId, request, actor(http));
-  }
-
   /** Canjear un codigo de entradas. Propietario o administrador. */
   @PostMapping("/redeem")
   public StatusResponse redeem(@RequestHeader("X-Tenant-Id") UUID tenantId, @Valid @RequestBody RedeemRequest request, HttpServletRequest http) {

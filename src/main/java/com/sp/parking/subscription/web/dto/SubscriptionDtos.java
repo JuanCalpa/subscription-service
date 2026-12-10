@@ -81,8 +81,36 @@ public final class SubscriptionDtos {
     UUID uuid, UUID tenantId, MovementType type, MovementStatus status, String description, String itemName,
     String discountCode, Integer discountPercent, BigDecimal listPrice, BigDecimal amount,
     Integer entriesDelta, Integer monthlyMonths, Integer balanceAfter, String reference,
-    String paymentReference, String requestedByName, String resolvedByName, Instant createdAt, Instant resolvedAt
+    String paymentReference, String requestedByName, String resolvedByName, Instant createdAt, Instant resolvedAt,
+    String checkoutReference, String checkoutStatus, String checkoutUrl, Instant checkoutExpiresAt, String paymentMethod
   ) {}
+
+  // ---------- Pagos en linea (SP-Pagos) ----------
+
+  /** Datos del pagador con las mismas reglas que valida SP-Pagos. */
+  public record BillingData(
+    @NotBlank(message = "Elige el tipo de documento") @Pattern(regexp = "CC|CE|NIT|PP|TI", message = "Tipo de documento no válido") String documentType,
+    @NotBlank(message = "Ingresa el número de documento")
+    @Pattern(regexp = "^[A-Za-z0-9]{4,15}$", message = "El documento debe tener de 4 a 15 letras o números, sin puntos ni guiones (NIT sin dígito de verificación)")
+    String document,
+    @NotBlank(message = "Ingresa el nombre o razón social") @Size(min = 3, max = 200, message = "El nombre debe tener entre 3 y 200 caracteres") String name,
+    @NotBlank(message = "Ingresa el correo") @Email(message = "El correo no es válido") @Size(max = 160) String email,
+    @NotBlank(message = "Ingresa el celular") @Pattern(regexp = "^3[0-9]{9}$", message = "El celular debe tener 10 dígitos y empezar por 3") String phone,
+    @NotBlank(message = "Ingresa la dirección") @Size(min = 5, max = 200, message = "La dirección debe tener entre 5 y 200 caracteres") String address,
+    @NotBlank(message = "Ingresa la ciudad") @Size(min = 2, max = 100, message = "La ciudad no es válida") String city
+  ) {}
+
+  public record CheckoutRequest(
+    @NotNull(message = "Elige la recarga") UUID rechargeUuid,
+    @Size(max = 40) String discountCode,
+    @NotNull(message = "Faltan los datos de facturación") @jakarta.validation.Valid BillingData customer
+  ) {}
+
+  /** checkoutUrl: a donde se envia al usuario. Si la recarga quedo en $0 (descuento total) ya se aplico y no hay pago. */
+  public record CheckoutStartResponse(MovementResponse movement, String checkoutUrl, String reference, boolean applied) {}
+
+  /** Estado oficial del cobro. status: PENDING, PROCESSING, APPROVED, REJECTED o EXPIRED. */
+  public record PaymentStatusResponse(String reference, String status, String message, String paymentMethod, MovementResponse movement) {}
 
   /** Compra de una recarga (queda pendiente hasta que se confirme el pago). */
   public record PurchaseRequest(
@@ -108,7 +136,6 @@ public final class SubscriptionDtos {
   // ---------- Super administrador ----------
 
   /** Confirmar el pago (con su referencia) o rechazar una recarga pendiente. */
-  public record ResolveRequest(@Size(max = 80) String paymentReference, @Size(max = 200) String note) {}
 
   /** Ajuste manual de una cuenta: saldo, suspension y notas. Los campos null no se cambian. */
   public record AccountUpdateRequest(@Min(value = 0, message = "El saldo no puede ser negativo") Integer entryCredits,

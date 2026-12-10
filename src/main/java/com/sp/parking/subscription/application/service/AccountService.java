@@ -4,6 +4,7 @@ import com.sp.parking.subscription.domain.model.*;
 import com.sp.parking.subscription.domain.repository.AccessCodeRepository;
 import com.sp.parking.subscription.domain.repository.SubscriptionAccountRepository;
 import com.sp.parking.subscription.domain.repository.SubscriptionMovementRepository;
+import com.sp.parking.subscription.infraestructure.client.AuditClient;
 import com.sp.parking.subscription.web.dto.SubscriptionDtos.*;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -34,17 +35,20 @@ public class AccountService {
   private final SubscriptionMovementRepository movementRepository;
   private final AccessCodeRepository codeRepository;
   private final CatalogService catalogService;
+  private final AuditClient auditClient;
 
   public AccountService(
     SubscriptionAccountRepository accountRepository,
     SubscriptionMovementRepository movementRepository,
     AccessCodeRepository codeRepository,
-    CatalogService catalogService
+    CatalogService catalogService,
+    AuditClient auditClient
   ) {
     this.accountRepository = accountRepository;
     this.movementRepository = movementRepository;
     this.codeRepository = codeRepository;
     this.catalogService = catalogService;
+    this.auditClient = auditClient;
   }
 
   /** Quien hace la accion (para el historial). */
@@ -140,6 +144,8 @@ public class AccountService {
       .entriesDelta(code.getValue()).balanceAfter(account.getEntryCredits())
       .requestedByUuid(actor.uuid()).requestedByName(actor.name()).resolvedByName(actor.name()).resolvedAt(Instant.now())
       .build());
+    auditClient.record(tenantId, actor.uuid(), actor.name(), AuditClient.CODE_REDEEM, code.getCode(),
+      "Código " + code.getCode() + ": +" + code.getValue() + " entradas · saldo " + account.getEntryCredits() + " entradas");
     return toStatus(account);
   }
 
@@ -182,34 +188,14 @@ public class AccountService {
     return accountRepository.findAllByOrderByCreatedAtDesc().stream().map(account -> toAccount(account, threshold)).toList();
   }
 
-  /** Recargas pendientes primero (las que esperan confirmacion de pago) y luego lo mas reciente. */
+  /** Ultimas recargas de todos los parqueaderos, o el historial de uno (sin el detalle de cada entrada de vehiculo). */
   @Transactional(readOnly = true)
-  public List<MovementResponse> adminMovements(boolean onlyPending, UUID tenantId) {
+  public List<MovementResponse> adminMovements(boolean onlyRecharges, UUID tenantId) {
     List<SubscriptionMovement> items = tenantId != null
       ? movementRepository.findTop100ByTenantIdAndTypeNotOrderByCreatedAtDesc(tenantId, MovementType.ENTRY_CONSUMED)
-      : onlyPending ? movementRepository.findByStatusOrderByCreatedAtAsc(MovementStatus.PENDING)
+      : onlyRecharges ? movementRepository.findTop50ByTypeOrderByCreatedAtDesc(MovementType.RECHARGE)
       : movementRepository.findTop200ByTypeNotOrderByCreatedAtDesc(MovementType.ENTRY_CONSUMED);
     return items.stream().map(AccountService::toResponse).toList();
-  }
-
-  /** Confirma el pago de una recarga pendiente y suma sus entradas. */
-  @Transactional
-  public MovementResponse approve(UUID movementUuid, ResolveRequest request, Actor actor) {
-    SubscriptionMovement movement = pending(movementUuid);
-    apply(movement, actor.name(), request == null ? null : request.paymentReference());
-    return toResponse(movement);
-  }
-
-  @Transactional
-  public MovementResponse reject(UUID movementUuid, ResolveRequest request, Actor actor) {
-    SubscriptionMovement movement = pending(movementUuid);
-    movement.setStatus(MovementStatus.REJECTED);
-    movement.setResolvedByName(actor.name());
-    movement.setResolvedAt(Instant.now());
-    if (request != null && request.note() != null && !request.note().isBlank()) {
-      movement.setDescription(trim(movement.getDescription() + " · Rechazada: " + request.note().trim(), 200));
-    }
-    return toResponse(movement);
   }
 
   /** Asigna una recarga sin pago (cortesia, convenio, pago por fuera...). */
@@ -248,6 +234,8 @@ public class AccountService {
         .entriesDelta(entriesDelta).balanceAfter(account.getEntryCredits())
         .requestedByUuid(actor.uuid()).requestedByName(actor.name()).resolvedByName(actor.name()).resolvedAt(Instant.now())
         .build());
+      auditClient.record(tenantId, null, actor.name(), AuditClient.BALANCE_ADJUST, "Saldo",
+        "Ajuste del super administrador: " + String.join(", ", changes));
     }
     return toAccount(account, catalogService.settings().getLowBalanceThreshold());
   }
@@ -284,6 +272,17 @@ public class AccountService {
     return account;
   }
 
+  /**
+   * Pago aprobado en SP-Pagos: suma las entradas de la recarga. Lo usa PaymentService con el movimiento ya bloqueado;
+   * si ya estaba aplicada no hace nada (el webhook y la consulta de estado pueden llegar los dos).
+   */
+  @Transactional
+  public boolean applyPaid(SubscriptionMovement movement, String paymentReference) {
+    if (movement.getStatus() == MovementStatus.COMPLETED) return false;
+    apply(movement, "SP-Pagos", paymentReference);
+    return true;
+  }
+
   /** Aplica una recarga: suma sus entradas al saldo. */
   private void apply(SubscriptionMovement movement, String resolvedBy, String paymentReference) {
     SubscriptionAccount account = locked(movement.getTenantId());
@@ -297,6 +296,47 @@ public class AccountService {
     movement.setPaymentReference(trim(paymentReference, 80));
     movement.setResolvedByName(resolvedBy);
     movement.setResolvedAt(Instant.now());
+    auditClient.record(movement.getTenantId(), null, resolvedBy, AuditClient.RECHARGE_APPROVED, auditRef(movement), approvalDetails(movement));
+  }
+
+  /** Recarga rechazada (por el super administrador o porque SP-Pagos la rechazo o vencio). */
+  public void auditRejected(SubscriptionMovement movement, String actorName, String reason) {
+    auditClient.record(movement.getTenantId(), null, actorName, AuditClient.RECHARGE_REJECTED, auditRef(movement),
+      movement.getItemName() + " (" + movement.getEntriesDelta() + " entradas) por " + AuditClient.money(movement.getAmount())
+        + " · " + reason + ". No se sumaron entradas");
+  }
+
+  /** Recarga pedida por el usuario: queda pendiente hasta que se pague. */
+  public void auditRequested(SubscriptionMovement movement, Actor actor, String channel) {
+    StringBuilder details = new StringBuilder(movement.getItemName() + " (" + movement.getEntriesDelta() + " entradas) por "
+      + AuditClient.money(movement.getAmount()));
+    if (movement.getDiscountCode() != null) details.append(" · código ").append(movement.getDiscountCode()).append(" (-").append(movement.getDiscountPercent()).append("%)");
+    details.append(" · ").append(channel);
+    auditClient.record(movement.getTenantId(), actor.uuid(), actor.name(), AuditClient.RECHARGE_REQUEST, auditRef(movement), details.toString());
+  }
+
+  static String auditRef(SubscriptionMovement movement) {
+    return movement.getCheckoutReference() != null ? movement.getCheckoutReference() : movement.getItemName();
+  }
+
+  /** "Recarga 500: +500 entradas · saldo 550 · pagada $40.000 con NEQUI en SP-Pagos (transacción TX-1)". */
+  private static String approvalDetails(SubscriptionMovement m) {
+    StringBuilder details = new StringBuilder(m.getItemName() + ": +" + m.getEntriesDelta() + " entradas · saldo " + m.getBalanceAfter() + " entradas · ");
+    boolean free = m.getAmount() == null || m.getAmount().signum() == 0;
+    if (free && m.getDescription() != null && m.getDescription().contains("sin costo")) {
+      details.append("asignada sin costo por el super administrador");
+    } else if (free) {
+      details.append("sin costo").append(m.getDiscountCode() != null ? " (código " + m.getDiscountCode() + " -" + m.getDiscountPercent() + "%)" : "");
+    } else if ("SP-Pagos".equals(m.getResolvedByName())) {
+      details.append("pagada ").append(AuditClient.money(m.getAmount()));
+      if (m.getPaymentMethod() != null) details.append(" con ").append(m.getPaymentMethod());
+      details.append(" en SP-Pagos");
+      if (m.getPaymentReference() != null && !m.getPaymentReference().equals(m.getCheckoutReference())) details.append(" (transacción ").append(m.getPaymentReference()).append(")");
+    } else {
+      details.append("pago de ").append(AuditClient.money(m.getAmount())).append(" confirmado por el super administrador");
+      if (m.getPaymentReference() != null) details.append(" (ref. ").append(m.getPaymentReference()).append(")");
+    }
+    return details.toString();
   }
 
   /** Codigo existente, activo, sin vencer y con usos disponibles. */
@@ -310,13 +350,6 @@ public class AccountService {
       throw new ResponseStatusException(CONFLICT, "El código " + code.getCode() + " ya alcanzó su límite de usos");
     }
     return code;
-  }
-
-  private SubscriptionMovement pending(UUID movementUuid) {
-    SubscriptionMovement movement = movementRepository.findByUuid(movementUuid)
-      .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "Movimiento no encontrado"));
-    if (movement.getStatus() != MovementStatus.PENDING) throw new ResponseStatusException(CONFLICT, "Esta recarga ya fue resuelta");
-    return movement;
   }
 
   private static String mode(SubscriptionAccount account) {
@@ -354,7 +387,8 @@ public class AccountService {
     return new MovementResponse(m.getUuid(), m.getTenantId(), m.getType(), m.getStatus(), m.getDescription(), m.getItemName(),
       m.getDiscountCode(), m.getDiscountPercent(), m.getListPrice(), m.getAmount(), m.getEntriesDelta(), m.getMonthlyMonths(),
       m.getBalanceAfter(), m.getReference(), m.getPaymentReference(), m.getRequestedByName(), m.getResolvedByName(),
-      m.getCreatedAt(), m.getResolvedAt());
+      m.getCreatedAt(), m.getResolvedAt(),
+      m.getCheckoutReference(), m.getCheckoutStatus(), m.getCheckoutUrl(), m.getCheckoutExpiresAt(), m.getPaymentMethod());
   }
 
   private static String trim(String value, int max) {

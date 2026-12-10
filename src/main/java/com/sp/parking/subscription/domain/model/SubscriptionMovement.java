@@ -50,6 +50,16 @@ public class SubscriptionMovement {
   /** Referencia externa (ticket o mensualidad): evita descontar dos veces la misma operacion. */
   @Column(length = 80)
   private String reference;
+  /** Cobro en SP-Pagos (solo recargas pagadas en linea): referencia unica, estado oficial y enlace del checkout. */
+  @Column(length = 100, unique = true)
+  private String checkoutReference;
+  @Column(length = 20)
+  private String checkoutStatus;
+  @Column(length = 500)
+  private String checkoutUrl;
+  private Instant checkoutExpiresAt;
+  @Column(length = 40)
+  private String paymentMethod;
   private UUID requestedByUuid;
   @Column(length = 120)
   private String requestedByName;

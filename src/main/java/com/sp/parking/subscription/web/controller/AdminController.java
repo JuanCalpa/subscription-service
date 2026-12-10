@@ -36,6 +36,11 @@ public class AdminController {
   @PostMapping("/recharges")
   public RechargeResponse createRecharge(@Valid @RequestBody RechargeRequest request) { return catalogService.saveRecharge(null, request); }
 
+  /** Elimina un plan de recarga. El historial y los pagos en curso no se afectan (guardan nombre, entradas y valor). */
+  @DeleteMapping("/recharges/{uuid}")
+  @ResponseStatus(org.springframework.http.HttpStatus.NO_CONTENT)
+  public void deleteRecharge(@PathVariable("uuid") UUID uuid) { catalogService.deleteRecharge(uuid); }
+
   @PutMapping("/recharges/{uuid}")
   public RechargeResponse updateRecharge(@PathVariable("uuid") UUID uuid, @Valid @RequestBody RechargeRequest request) { return catalogService.saveRecharge(uuid, request); }
 
@@ -66,20 +71,13 @@ public class AdminController {
     return accountService.grant(tenantId, request, SubscriptionController.actor(http));
   }
 
-  /** Movimientos: ?pending=true solo recargas por confirmar; ?tenantId=... historial de un parqueadero. */
+  /**
+   * Movimientos: ?recharges=true ultimas recargas de todos los parqueaderos (pagos en linea, solo lectura);
+   * ?tenantId=... historial de un parqueadero. Las recargas se aprueban solas cuando SP-Pagos confirma el pago.
+   */
   @GetMapping("/movements")
-  public List<MovementResponse> movements(@RequestParam(name = "pending", defaultValue = "false") boolean pending,
+  public List<MovementResponse> movements(@RequestParam(name = "recharges", defaultValue = "false") boolean recharges,
                                           @RequestParam(name = "tenantId", required = false) UUID tenantId) {
-    return accountService.adminMovements(pending, tenantId);
-  }
-
-  @PostMapping("/movements/{uuid}/approve")
-  public MovementResponse approve(@PathVariable("uuid") UUID uuid, @Valid @RequestBody(required = false) ResolveRequest request, HttpServletRequest http) {
-    return accountService.approve(uuid, request, SubscriptionController.actor(http));
-  }
-
-  @PostMapping("/movements/{uuid}/reject")
-  public MovementResponse reject(@PathVariable("uuid") UUID uuid, @Valid @RequestBody(required = false) ResolveRequest request, HttpServletRequest http) {
-    return accountService.reject(uuid, request, SubscriptionController.actor(http));
+    return accountService.adminMovements(recharges, tenantId);
   }
 }

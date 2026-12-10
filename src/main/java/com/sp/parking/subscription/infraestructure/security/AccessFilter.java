@@ -39,7 +39,9 @@ public class AccessFilter extends OncePerRequestFilter {
 
   @Override
   protected boolean shouldNotFilter(HttpServletRequest request) {
-    return !request.getRequestURI().startsWith("/api/") || HttpMethod.OPTIONS.matches(request.getMethod());
+    // El webhook de SP-Pagos no trae sesion: lo valida la firma HMAC en PaymentService.
+    return !request.getRequestURI().startsWith("/api/") || HttpMethod.OPTIONS.matches(request.getMethod())
+      || "/api/payments/sp-pagos/webhook".equals(request.getRequestURI());
   }
 
   @Override
