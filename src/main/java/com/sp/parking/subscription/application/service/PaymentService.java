@@ -3,6 +3,7 @@ package com.sp.parking.subscription.application.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sp.parking.subscription.domain.model.MovementStatus;
+import com.sp.parking.subscription.domain.model.MovementType;
 import com.sp.parking.subscription.domain.model.SubscriptionAccount;
 import com.sp.parking.subscription.domain.model.SubscriptionMovement;
 import com.sp.parking.subscription.domain.repository.SubscriptionAccountRepository;
@@ -27,6 +28,7 @@ import java.time.ZoneId;
 import java.util.Locale;
 import java.util.UUID;
 import static org.springframework.http.HttpStatus.BAD_REQUEST;
+import static org.springframework.http.HttpStatus.CONFLICT;
 import static org.springframework.http.HttpStatus.NOT_FOUND;
 import static org.springframework.http.HttpStatus.UNAUTHORIZED;
 
@@ -54,6 +56,11 @@ public class PaymentService {
   /** Crea la recarga pendiente y su cobro en SP-Pagos. Si SP-Pagos falla no queda nada guardado. */
   @Transactional
   public CheckoutStartResponse start(UUID tenantId, CheckoutRequest request, AccountService.Actor actor) {
+    // La cuenta bloqueada hace que dos clics (o dos pestañas) al mismo tiempo no creen dos cobros.
+    accountRepository.lockByTenantId(tenantId);
+    boolean inProgress = movementRepository.findByTenantIdAndStatus(tenantId, MovementStatus.PENDING).stream()
+      .anyMatch(m -> m.getType() == MovementType.RECHARGE && m.getCheckoutReference() != null);
+    if (inProgress) throw new ResponseStatusException(CONFLICT, "Ya tienes un pago en proceso. Continúalo o elimínalo antes de iniciar otro.");
     MovementResponse created = accountService.requestPurchase(tenantId, new PurchaseRequest(request.rechargeUuid(), request.discountCode()), actor);
     BillingData customer = request.customer();
     saveBilling(tenantId, customer);
@@ -76,6 +83,34 @@ public class PaymentService {
     return new CheckoutStartResponse(AccountService.toResponse(movement), checkout.checkoutUrl(), reference, false);
   }
 
+  /**
+   * Solo un pago en proceso por parqueadero. Antes de rechazar se actualiza cada cobro pendiente con el estado
+   * oficial de SP-Pagos (pudo aprobarse, rechazarse o vencer sin que llegara el aviso). Si SP-Pagos no responde,
+   * un cobro cuyo plazo ya paso se da por vencido. Transaccion propia: los estados actualizados se guardan
+   * aunque despues se rechace el nuevo pago. Devuelve el motivo para no iniciar otro, o null.
+   */
+  @Transactional
+  public String paymentInProgress(UUID tenantId) {
+    for (SubscriptionMovement pending : movementRepository.findByTenantIdAndStatus(tenantId, MovementStatus.PENDING)) {
+      if (pending.getType() != MovementType.RECHARGE || pending.getCheckoutReference() == null) continue;
+      SubscriptionMovement current;
+      try {
+        CheckoutState state = client.status(pending.getCheckoutReference());
+        current = applyState(pending.getCheckoutReference(), state.status(), state.amount(), state.transactionId(), state.paymentMethod());
+      } catch (ResponseStatusException ex) {
+        boolean expired = pending.getCheckoutExpiresAt() != null && pending.getCheckoutExpiresAt().isBefore(Instant.now());
+        current = expired ? applyState(pending.getCheckoutReference(), "EXPIRED", null, null, null) : pending;
+      }
+      if (current != null && current.getStatus() == MovementStatus.PENDING) {
+        return "PROCESSING".equals(current.getCheckoutStatus())
+          ? "SP-Pagos está procesando tu pago de " + current.getItemName() + ". Espera la confirmación antes de iniciar otro."
+          : "Ya tienes un pago en proceso (" + current.getItemName() + " por $" + String.format(Locale.ROOT, "%,d", current.getAmount().longValue()).replace(',', '.')
+            + "). Continúalo o elimínalo antes de iniciar otro.";
+      }
+    }
+    return null;
+  }
+
   /** Datos de facturacion del ultimo pago, para proponerlos en el formulario. */
   @Transactional(readOnly = true)
   public BillingData billing(UUID tenantId) {
@@ -95,6 +130,39 @@ public class PaymentService {
     SubscriptionMovement movement = applyState(found.getCheckoutReference(), state.status(), state.amount(), state.transactionId(), state.paymentMethod());
     return new PaymentStatusResponse(reference, normalizeStatus(state.status(), movement.getCheckoutStatus()), state.message(),
       state.paymentMethod(), AccountService.toResponse(movement));
+  }
+
+  /**
+   * Elimina una solicitud de pago pendiente (el usuario salio del checkout y quiere volver a empezar).
+   * Antes se consulta el estado oficial: si ya se aprobo se aplica en lugar de eliminarla, y si SP-Pagos lo
+   * esta procesando se deja pendiente. Si despues llega un APPROVED del enlace anterior, applyState igual
+   * suma las entradas: el dinero se recibio.
+   */
+  @Transactional
+  public MovementResponse cancel(UUID tenantId, String reference, AccountService.Actor actor) {
+    SubscriptionMovement found = movementRepository.findByCheckoutReference(reference)
+      .filter(m -> m.getTenantId().equals(tenantId))
+      .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "No encontramos ese pago en este parqueadero"));
+    if (found.getStatus() != MovementStatus.PENDING) return AccountService.toResponse(found);
+    CheckoutState state = null;
+    try {
+      state = client.status(found.getCheckoutReference());
+    } catch (ResponseStatusException ex) {
+      // SP-Pagos no responde o no conoce el cobro: se elimina igual (un pago posterior se aplica de todas formas).
+      log.warn("No se pudo consultar {} antes de eliminarlo: {}", reference, ex.getReason());
+    }
+    SubscriptionMovement movement = state == null ? movementRepository.lockByCheckoutReference(reference).orElseThrow()
+      : applyState(found.getCheckoutReference(), state.status(), state.amount(), state.transactionId(), state.paymentMethod());
+    if (movement.getStatus() != MovementStatus.PENDING || "PROCESSING".equals(movement.getCheckoutStatus())) {
+      return AccountService.toResponse(movement);
+    }
+    movement.setStatus(MovementStatus.REJECTED);
+    movement.setCheckoutStatus("CANCELLED");
+    movement.setResolvedByName(actor.name());
+    movement.setResolvedAt(Instant.now());
+    appendNote(movement, "Solicitud de pago eliminada por el usuario");
+    accountService.auditRejected(movement, actor.name(), "El usuario eliminó la solicitud de pago");
+    return AccountService.toResponse(movement);
   }
 
   /**

@@ -11,6 +11,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import static org.springframework.http.HttpStatus.CONFLICT;
 import static org.springframework.http.HttpStatus.FORBIDDEN;
 
 /** Recargas pagadas en linea con SP-Pagos. */
@@ -27,6 +28,9 @@ public class PaymentController {
   @PostMapping("/api/subscription/checkout")
   public CheckoutStartResponse checkout(@RequestHeader("X-Tenant-Id") UUID tenantId, @Valid @RequestBody CheckoutRequest request, HttpServletRequest http) {
     requireManager(http);
+    // Un solo pago en proceso por parqueadero (se verifica con el estado actual de SP-Pagos).
+    String inProgress = paymentService.paymentInProgress(tenantId);
+    if (inProgress != null) throw new ResponseStatusException(CONFLICT, inProgress);
     return paymentService.start(tenantId, request, SubscriptionController.actor(http));
   }
 
@@ -34,6 +38,16 @@ public class PaymentController {
   @GetMapping("/api/subscription/checkout/{reference}")
   public PaymentStatusResponse status(@RequestHeader("X-Tenant-Id") UUID tenantId, @PathVariable String reference) {
     return paymentService.refresh(tenantId, reference);
+  }
+
+  /**
+   * Elimina una solicitud de pago pendiente para poder empezar otra. Devuelve el movimiento: REJECTED si se
+   * elimino, COMPLETED si SP-Pagos ya lo habia aprobado, o PENDING si lo esta procesando.
+   */
+  @PostMapping("/api/subscription/checkout/{reference}/cancel")
+  public MovementResponse cancel(@RequestHeader("X-Tenant-Id") UUID tenantId, @PathVariable String reference, HttpServletRequest http) {
+    requireManager(http);
+    return paymentService.cancel(tenantId, reference, SubscriptionController.actor(http));
   }
 
   /** Datos de facturacion del ultimo pago para prellenar el formulario. */
